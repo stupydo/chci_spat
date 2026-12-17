@@ -124,22 +124,28 @@ are kept as delivered (an unknown category is quarantined).
   - **Alternative distributed mitigation (`--skew-strategy salted`):** Salts `client_id` with `pmod(monotonically_increasing_id(), 16)` on `crm_events` and explodes `silver_clients` across `0..15` (`SALT_BUCKETS = 16`), splitting `VIP_CORP_001` evenly across 16 join partitions when dimension broadcast is not feasible.
   - **Baseline for comparison (`--skew-strategy baseline`):** Sets `spark.sql.autoBroadcastJoinThreshold = -1`, disables AQE (`spark.sql.adaptive.enabled = false`, `spark.sql.adaptive.skewJoin.enabled = false`), and forces a Sort-Merge Join (`hint("merge")`).
 
-<!-- TODO: After running Days 1-14 in Docker (`docs/evidence/README.md`), replace the pending cells below with observed Spark History Server metrics (`http://localhost:18080`) and screenshot links. -->
-
 ### Before vs. After Skew Mitigation Metrics
 
-| Metric | Unoptimized (Skewed Shuffle Join) | Optimized (`broadcast`) |
+Measured across the full 14-day slice (`2026-01-01` – `2026-01-14`, 42,507 events, `VIP_CORP_001` = 19,151 / 45.05%) on the Docker Spark cluster (`spark://spark-master:7077`, Spark History Server `http://localhost:18080`):
+
+| Metric | Unoptimized (`baseline` — `app-20261203124459-0001`) | Optimized (`broadcast` — `app-20261203125455-0002`) |
 | :--- | :---: | :---: |
 | **Strategy / Config** | Sort-Merge Join (`autoBroadcastJoinThreshold=-1`, AQE off) | Broadcast Hash Join (`F.broadcast(silver_clients)`) |
-| **Stage Duration** | <!-- TODO: capture from Spark UI --> | <!-- TODO: capture from Spark UI --> |
-| **Max Task Duration vs. Median** | <!-- TODO: capture from Spark UI --> | <!-- TODO: capture from Spark UI --> |
-| **Max Shuffle Read Size per Task** | <!-- TODO: capture from Spark UI --> | <!-- TODO: capture from Spark UI --> |
-| **Spill (Memory / Disk)** | <!-- TODO: capture from Spark UI --> | <!-- TODO: capture from Spark UI --> |
+| **Total App Duration (14 days)** | 595.27 s (811 stages, 234,360 ms total executor CPU) | 412.54 s (864 stages, 171,230 ms total executor CPU; **−30.7%**) |
+| **Total Shuffle Read (14 days)** | 11,100,361 B (~10.59 MiB) | 5,813,024 B (~5.54 MiB; **−47.6%**, dedup window only) |
+| **Peak Stage Exec Time / Max vs. Median Task** | Stage 913: 3,765 ms total; tasks min 353 / median 458 / max 727 ms | Stage 1719: 317 ms total; tasks min 17 / median 23 / max 101 ms |
+| **Max Shuffle Read Size per Task vs. Median** | Stage 1487: max 232.6 KiB (1,675 records) vs. median 36.9 KiB (263 records, **6.30× skew**) | Stage 1719: max 26.3 KiB (426 records) vs. median 24.3 KiB (405 records, **1.08× balanced**) |
+| **Spill (Memory / Disk)** | 0 B / 0 B | 0 B / 0 B |
 
 ### Spark UI Screenshots
 
-- **Baseline (Skewed):** `docs/evidence/crm_skew_baseline_stage.png` *(pending capture during Docker run)*
-- **Optimized:** `docs/evidence/crm_skew_optimized_stage.png` *(pending capture during Docker run)*
+- **Baseline (Skewed Sort-Merge Join — Stage 1487, `app-20261203124459-0001`):** Task 4 (`VIP_CORP_001` partition) reads **232.6 KiB / 1,675 records** vs. **36.9 KiB / 263 records** median.
+
+  ![Baseline skewed stage](evidence/crm_skew_baseline_stage.png)
+
+- **Optimized (Broadcast Hash Join — Stage 1719, `app-20261203125455-0002`):** Balanced tasks (**22.3–26.3 KiB**, **360–426 records**).
+
+  ![Optimized broadcast stage](evidence/crm_skew_optimized_stage.png)
 
 ---
 
@@ -172,6 +178,9 @@ are kept as delivered (an unknown category is quarantined).
 | Silver | `silver_expenses` | `quarantine_<reason>` (7 checks) | `WARN` | `missing_exp_id`, `missing_department`, `unknown_category`, `missing_amount`, `amount_non_positive`, `unknown_currency`, `unparsable_expense_date` | Row to `silver_quarantine/expenses` with `dq_reasons`, continue |
 | Silver | `silver_projects` | `not_null_project_id`, `unique_project_id`, `row_reconciliation` | `ERROR` | Unique non-NULL key; valid + quarantined + duplicates removed = Bronze rows | Fail task |
 | Silver | `silver_projects` | `quarantine_ratio` + `quarantine_<reason>` (5 checks) | `WARN` | Ratio > 1%; reasons `missing_project_id`, `missing_client_id`, `invalid_status`, `invalid_budget` (NULL or <= 0), `unknown_client` (not in `silver_clients`) | Row to `silver_quarantine/projects` with `dq_reasons`, continue |
+| Silver | `silver_crm_events` | `not_null_event_id`, `not_null_client_id`, `not_null_event_timestamp`, `not_null_client_tier`, `valid__batch_date`, `unique_event_id`, `row_reconciliation` | `ERROR` | Unique, non-NULL key & UTC timestamp, client enrichment, batch date, valid + quarantined = distinct `event_id` in Bronze | Fail task |
+| Silver | `silver_crm_events` | `quarantine_ratio`, `duplicate_rate`, `quarantine_<reason>` (6 checks) | `WARN` | Quarantine > 8%, duplicate > 10%, or any of `missing_event_id`, `missing_client_id`, `invalid_event_type`, `invalid_timestamp`, `invalid_payload_json`, `unknown_client_id` | Row to `silver_quarantine/crm_events` with `dq_reasons`, continue |
+| Gold | `gold_client_engagement` | `expected_schema`, `unique_key`, `event_count_reconciliation` | `ERROR` | Non-NULL unique `(client_id, client_tier, event_type, event_date)` grain; `SUM(event_count) == COUNT(*)` in `silver_crm_events` (`event_date <= batch_date`) | Fail task |
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 
 ---
